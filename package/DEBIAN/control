@@ -1,0 +1,14 @@
+Package: tux-file-recovery
+Version: 2.2.0
+Architecture: all
+Maintainer: Tux File Recovery Project <local@localhost>
+Depends: python3, python3-tk, file, python3-pil, poppler-utils, qpdf
+Conflicts: clearrecover
+Replaces: clearrecover
+Provides: clearrecover
+Section: utils
+Priority: optional
+Description: Tux File Recovery - non-destructive file inspection and salvage
+ Scans a folder of recovered or damaged files, verifies what is intact,
+ and salvages ZIP/Office members, images, PDFs and text into a separate
+ output folder with a CSV report. Source files are never modified.

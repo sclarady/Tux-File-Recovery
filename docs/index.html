@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tux File Recovery: save what you can from damaged files</title>
+<meta name="description" content="Check a folder of damaged files on Linux, see which are intact, and save what is left of the rest. Originals are never changed.">
+<meta property="og:title" content="Tux File Recovery: save what you can from damaged files">
+<meta property="og:description" content="Check a folder of damaged files on Linux, see which are intact, and save what is left of the rest. Originals are never changed.">
+<link rel="icon" href="assets/icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar wrap">
+  <a class="brand" href="#main"><img src="assets/icon.png" alt="" width="36" height="36">Tux File Recovery</a>
+  <nav aria-label="Main"><a href="#install">Install</a><a href="#help">Help</a><a href="https://github.com/sclarady/Tux-File-Recovery">GitHub</a></nav>
+</header>
+<main id="main">
+<div class="wrap hero">
+  <h1>See what’s still good in your damaged files.</h1>
+  <p class="lead">Point Tux File Recovery at a folder. It shows which files are intact, saves what it can from the rest, and never changes your originals.</p>
+  <a class="button" href="downloads/tux-file-recovery_2.2.0_all.deb">Download version 2.2.0</a>
+  <p class="fine">.deb package for Ubuntu, Kubuntu, Linux Mint and other Debian-based systems.</p>
+  <div class="scan" role="region" aria-label="Sample scan" tabindex="0"><table><caption>From a test scan of sample files</caption><thead><tr><th scope="col">File</th><th scope="col">Status in the app</th><th scope="col">What that meant</th></tr></thead><tbody>
+  <tr class="ok"><td>Letter to landlord.docx</td><td>Archive CRC verified</td><td>Intact. Nothing to fix.</td></tr><tr class="some"><td>Kitchen budget.docx</td><td>Recovery candidates / review</td><td>Cut short. Text saved and document rebuilt.</td></tr><tr class="some"><td>Beach 2019.jpg</td><td>Recovery candidates / review</td><td>Cut short. The readable part saved as PNG.</td></tr><tr class="no"><td>Old backup.zip</td><td>Empty or zero-filled</td><td>Only zeros. Nothing left to save.</td></tr>
+  </tbody></table></div>
+</div>
+<section class="note"><div class="wrap"><h2>It does not bring back deleted files</h2><p>It works on files you still have, including files another tool pulled off a failing or formatted drive. If you just deleted something, stop using that drive and use an undelete tool first.</p></div></section>
+<section><div class="wrap"><h2>What it can save</h2><dl class="kinds">
+<div><dt>Word, Excel and PowerPoint</dt><dd>Text, pictures and a rebuilt file made from the undamaged parts (.docx, .xlsx and .pptx).</dd></div>
+<div><dt>ZIP files</dt><dd>A new ZIP holding every member that passes its checksum.</dd></div>
+<div><dt>PDFs</dt><dd>A repaired copy, plus the text inside.</dd></div>
+<div><dt>Photos and images</dt><dd>Whatever part of the picture still decodes, saved as PNG.</dd></div>
+<div><dt>Older Office files and unknown data</dt><dd>Readable scraps of text, marked as unverified.</dd></div></dl>
+<p class="gap">Damage can’t always be undone. Open each saved file and check it before you rely on it.</p></div></section>
+<section id="install" class="alt"><div class="wrap"><h2>Install and run a scan</h2><ol class="steps">
+<li><h3>Install the package</h3><p><a href="downloads/tux-file-recovery_2.2.0_all.deb">Download the .deb file</a>, double-click it and choose Install. If you prefer the terminal, run this in the folder that holds it:</p><div class="cmd"><code>sudo apt install ./tux-file-recovery_2.2.0_all.deb</code><button type="button">Copy</button></div></li>
+<li><h3>Choose two folders</h3><p>One holds the files to check. The other is where results go, and it can’t be inside the first.</p></li>
+<li><h3>Click Scan and Recover</h3><p>Results appear as each file finishes. Open them from <strong>File, Open Last Results Folder</strong>, along with a report you can open as a spreadsheet.</p></li>
+</ol></div></section>
+<section id="help"><div class="wrap"><h2>Help</h2><div class="help"><details><summary>What does “Recovery candidates / review” mean?</summary><p>Something was saved from that file. It may be complete or only a fragment, so open it and look.</p></details><details><summary>Where are my saved files?</summary><p>Each scan makes a new folder named <code>TuxFileRecovery-</code> plus a few letters, inside the results folder you chose. Saved files are in its <code>recovered</code> folder.</p></details><details><summary>I have ClearRecover installed</summary><p>Tux File Recovery is its new name. Installing it replaces ClearRecover.</p></details><details><summary>How do I remove it?</summary><div class="cmd"><code>sudo apt remove tux-file-recovery</code><button type="button">Copy</button></div><p>Files you recovered are kept.</p></details></div><p class="report">Found a problem? <a href="https://github.com/sclarady/Tux-File-Recovery/issues">Report it on GitHub</a>.</p></div></section>
+</main>
+<footer><div class="wrap"><p>© 2026 Shawn M. Clarady. Free software under the GPL-3.0 license, with no warranty.</p><p><a href="https://github.com/sclarady/Tux-File-Recovery">Source code</a></p></div></footer>
+<script src="page.js"></script>
+</body>
+</html>

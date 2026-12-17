@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Tux File Recovery
+GenericName=File Recovery
+Comment=Inspect and salvage damaged or recovered files without changing the originals
+Exec=tux-file-recovery
+Icon=tux-file-recovery
+Type=Application
+Categories=Utility;System;
+Keywords=recover;recovery;salvage;repair;undelete;corrupt;
+StartupWMClass=Tux-file-recovery
+Terminal=false

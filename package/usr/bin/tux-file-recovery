@@ -1,0 +1,263 @@
+#!/usr/bin/python3
+import os, pathlib, hashlib, math, collections, zipfile, csv, subprocess, threading, queue, re, zlib, struct, xml.etree.ElementTree as ET
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+P=pathlib.Path
+LIMIT=64*1024*1024
+W='{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+def extract_xml(data):
+    root=ET.fromstring(data)
+    return '\n'.join(''.join(t.text or '' for t in p.iter(W+'t')) for p in root.iter(W+'p'))
+def inspect(p,out,seen):
+    h=hashlib.sha256(); counts=collections.Counter(); size=0
+    with p.open('rb') as f:
+        while b:=f.read(1024*1024): h.update(b); counts.update(b); size+=len(b)
+    digest=h.hexdigest(); duplicate=seen.get(digest,''); seen.setdefault(digest,str(p))
+    entropy=-sum((n/size)*math.log2(n/size) for n in counts.values()) if size else 0
+    kind=subprocess.run(['file','-b','--',str(p)],capture_output=True,text=True,timeout=20).stdout.strip()
+    status='Unknown'; notes=[]; saved=[]
+    def save(name,data):
+        dest=out/name; dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(data); saved.append(str(dest))
+    if not size or counts.get(0)==size: status='Empty or zero-filled'
+    elif zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p) as z:
+            names=z.namelist(); bad=[]; budget=LIMIT
+            for i in z.infolist():
+                if i.is_dir(): continue
+                if i.file_size>budget: bad.append('validation limit'); continue
+                budget-=i.file_size
+                try:
+                    data=z.read(i)
+                    if i.filename=='word/document.xml':
+                        t=extract_xml(data)
+                        if t.strip(): save('document.txt',t.encode())
+                    elif i.filename.startswith(('word/media/','xl/media/','ppt/media/')): save('media/'+str(len(saved))+'_'+P(i.filename).name,data)
+                except Exception as e: bad.append(str(e))
+            expected={'docx':'word/document.xml','xlsx':'xl/workbook.xml','pptx':'ppt/presentation.xml'}.get(p.suffix.lower().lstrip('.'))
+            status='Partial recovery' if bad and saved else 'Unknown / damaged' if bad else 'Extension mismatch' if expected and expected not in names else 'Archive CRC verified'
+            notes.extend(bad[:5])
+    else:
+        with p.open('rb') as f: data=f.read(LIMIT)
+        # Salvage intact ZIP local entries with known sizes or deflate end markers.
+        pos=0; entries={}; total=0
+        while (i:=data.find(b'PK\x03\x04',pos))>=0:
+            pos=i+4
+            try:
+                _,flags,method,_,_,crc,cs,us,nl,xl=struct.unpack_from('<5H3I2H',data,i+4)
+                start=i+30+nl+xl; name=data[i+30:i+30+nl].decode('utf-8');
+                if flags&1 or not name or start>len(data) or total>=LIMIT: continue
+                if method==8:
+                    d=zlib.decompressobj(-15); raw=d.decompress(data[start:start+cs] if cs and not flags&8 else data[start:],LIMIT-total)
+                    if not d.eof: continue
+                    if flags&8:
+                        end=len(data)-len(d.unused_data) if not cs or flags&8 else start+cs-len(d.unused_data)
+                        if data[end:end+4]==b'PK\x07\x08': end+=4
+                        crc,cs,us=struct.unpack_from('<III',data,end)
+                elif method==0 and not flags&8: raw=data[start:start+cs]
+                else: continue
+                if len(raw)!=us or zlib.crc32(raw)!=crc or len(raw)>LIMIT-total: continue
+                entries[name]=raw; total+=len(raw)
+            except Exception: continue
+        if entries:
+            out.mkdir(parents=True,exist_ok=True); dest=out/'salvaged.zip'
+            with zipfile.ZipFile(dest,'w',zipfile.ZIP_DEFLATED) as z:
+                for n,b in entries.items():
+                    if not n.startswith('/') and '..' not in P(n).parts and '\\' not in n: z.writestr(n,b)
+            saved.append(str(dest)); status='Partial recovery'
+            if 'word/document.xml' in entries:
+                try: save('document.txt',extract_xml(entries['word/document.xml']).encode())
+                except Exception: pass
+        elif 'text' in kind.lower() and p.suffix.lower() not in ('.docx','.xlsx','.pptx','.zip','.jpg','.png','.pdf'): status='Recognized text'
+        elif p.suffix.lower() in ('.docx','.xlsx','.pptx','.zip'):
+            fragments=re.findall(rb'[\x20-\x7e]{24,}',data)
+            fragments += [s.decode('utf-16le').encode() for s in re.findall(rb'(?:[\x20-\x7e]\x00){24,}',data)]
+            if fragments: save('unverified-fragments.txt',b'\n'.join(fragments)); status='Partial / unverified text'
+            else: status='No content recovered'
+        elif kind!='data': status='Recognized format (not validated)'
+        elif entropy>7.8: status='High entropy / unknown'
+    return [str(p),size,kind,status,round(entropy,3),digest,duplicate,'; '.join(saved),'; '.join(notes)]
+# Deep recovery: mmap scans the entire file without loading it into RAM.
+import mmap, shutil, tempfile, binascii
+
+def deep(p,out,seen):
+    row=inspect(p,out,seen)
+    saved=[]; notes=[]; out.mkdir(parents=True,exist_ok=True)
+    def save(name,data):
+        q=out/name; q.write_bytes(data); saved.append(str(q))
+    def run(args):
+        try:
+            r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=180)
+            if r.returncode: notes.append(f'{args[0]} exit {r.returncode}')
+            return r.stdout
+        except Exception as e: notes.append(str(e)); return b''
+    ext=p.suffix.lower(); kind=row[2].lower()
+    if not row[1] or row[3]=='Empty or zero-filled': return row
+    with p.open('rb') as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as m:
+        # Recover CRC-verified local ZIP members, including entries beyond 64 MiB.
+        entries={}; pos=0
+        while (i:=m.find(b'PK\x03\x04',pos))>=0:
+            pos=i+4
+            try:
+                _,flags,method,_,_,crc,cs,us,nl,xl=struct.unpack_from('<5H3I2H',m,i+4)
+                start=i+30+nl+xl; name=m[i+30:i+30+nl].decode('utf8')
+                if flags&1 or not name or name.startswith('/') or '..' in P(name).parts or '\\' in name or method not in (0,8): continue
+                if method==0 and flags&8: continue
+                if cs==0xffffffff or us==0xffffffff: continue
+                with tempfile.TemporaryFile() as tmp:
+                    offset=start; count=0; check=0; dec=zlib.decompressobj(-15) if method==8 else None
+                    end=len(m) if flags&8 else min(len(m),start+cs)
+                    while offset<end:
+                        b=m[offset:min(end,offset+65536)]; offset+=len(b)
+                        raw=dec.decompress(b) if dec else b
+                        tmp.write(raw); count+=len(raw); check=zlib.crc32(raw,check)
+                        if dec and dec.eof:
+                            offset-=len(dec.unused_data); break
+                    if dec and not dec.eof: continue
+                    if flags&8:
+                        if m[offset:offset+4]==b'PK\x07\x08': offset+=4
+                        crc,cs,us=struct.unpack_from('<III',m,offset)
+                    if count!=us or check!=crc: continue
+                    if name in entries: continue
+                    if not entries: archive=zipfile.ZipFile(out/'deep-rebuilt.zip','w',zipfile.ZIP_DEFLATED,allowZip64=True)
+                    tmp.seek(0)
+                    with archive.open(name,'w',force_zip64=True) as dest: shutil.copyfileobj(tmp,dest)
+                    entries[name]=True
+                    pos=max(pos,offset)
+            except (ValueError, OSError, struct.error,zlib.error,UnicodeError): continue
+        if entries:
+            archive.close(); saved.append(str(out/'deep-rebuilt.zip'))
+            with zipfile.ZipFile(out/'deep-rebuilt.zip') as z:
+                for n in entries:
+                    if n.endswith('.xml') and n.startswith(('word/','xl/','ppt/')):
+                        try:
+                            root=ET.fromstring(z.read(n)); vals=[e.text for e in root.iter() if e.text and e.tag.rsplit('}',1)[-1] in ('t','v')]
+                            if vals: save('xml-'+str(len(saved))+'.txt',('\n'.join(vals)).encode())
+                        except Exception as e: notes.append(str(e))
+            for marker,suffix in [('word/document.xml','.docx'),('xl/workbook.xml','.xlsx'),('ppt/presentation.xml','.pptx')]:
+                if marker in entries and '[Content_Types].xml' in entries:
+                    q=out/('rebuilt'+suffix); shutil.copyfile(out/'deep-rebuilt.zip',q); saved.append(str(q)); break
+        # Carve complete candidate images and PDFs; validate PNG chunk CRCs.
+        for sig,ending,suffix in [(b'\xff\xd8\xff',b'\xff\xd9','jpg'),(b'\x89PNG\r\n\x1a\n',b'IEND\xaeB`\x82','png'),(b'%PDF-',b'%%EOF','pdf'),(b'GIF89a',None,'gif')]:
+            if ending is None: continue
+            pos=0
+            while (i:=m.find(sig,pos))>=0:
+                pos=i+len(sig); j=m.find(ending,pos)
+                if j<0: break
+                end=j+len(ending)
+                if suffix=='png':
+                    k=i+8; valid=False
+                    while k+12<=end:
+                        length=struct.unpack_from('>I',m,k)[0]; stop=k+12+length
+                        if stop>end or zlib.crc32(m[k+4:stop-4])!=struct.unpack_from('>I',m,stop-4)[0]: break
+                        if m[k+4:k+8]==b'IEND': valid=True; break
+                        k=stop
+                    if not valid: continue
+                q=out/f'candidate-{i}.{suffix}'
+                with q.open('wb') as dest:
+                    for k in range(i,end,1024*1024): dest.write(m[k:min(end,k+1024*1024)])
+                saved.append(str(q)); pos=end
+        if ext in ('.doc','.docx','.xls','.xlsx','.ppt','.pptx','.txt','.rtf','.odt','.ods','.pdf') or kind=='data':
+            q=out/'deep-unverified-text.txt'; found=False
+            with q.open('wb') as dest:
+                for pattern,encoding in [(rb'[\x20-\x7e]{24,}','ascii'),(rb'(?:[\x20-\x7e]\x00){24,}','utf-16le'),(rb'(?:\x00[\x20-\x7e]){24,}','utf-16be')]:
+                    for match in re.finditer(pattern,m):
+                        dest.write(f'Offset {match.start()}: '.encode()+match.group().decode(encoding).encode()+b'\n'); found=True
+            if found: saved.append(str(q))
+            else: q.unlink()
+    if ext=='.pdf' or 'pdf document' in kind:
+        if shutil.which('pdftotext'):
+            q=out/'pdf-text.txt'; run(['pdftotext','-layout',str(p),str(q)])
+            if q.exists() and q.stat().st_size: saved.append(str(q))
+        if shutil.which('qpdf'):
+            q=out/'repaired.pdf'; run(['qpdf',str(p),str(q)])
+            if q.exists() and q.stat().st_size: saved.append(str(q))
+    if ext in ('.jpg','.jpeg','.png','.tif','.tiff','.bmp','.gif','.webp'):
+        try:
+            from PIL import Image,ImageFile
+            ImageFile.LOAD_TRUNCATED_IMAGES=True
+            with Image.open(p) as im:
+                im.load(); q=out/'decoded-image.png'; im.save(q); saved.append(str(q))
+        except Exception as e: notes.append('Image decode: '+str(e))
+    if ext in ('.doc','.xls','.ppt','.rtf','.odt','.ods','.odp') and shutil.which('libreoffice'):
+        notes.append('Legacy Office: raw text only; use LibreOffice manually for conversion')
+    if saved:
+        row[7]='; '.join(filter(None,[row[7],*saved])); row[3]='Recovery candidates / review' if row[3]!='Archive CRC verified' else row[3]
+    row[8]='; '.join(filter(None,[row[8],*notes]))
+    try: out.rmdir()
+    except OSError: pass
+    return row
+
+
+class App:
+    def __init__(self,r):
+        self.r=r; r.title('Tux File Recovery 2.2'); r.geometry('950x600'); self.q=queue.Queue(); self.stop=threading.Event(); self.src=tk.StringVar(); self.dst=tk.StringVar(); self.msg=tk.StringVar(value='Step 1: choose the folder of files to check and a separate output folder.'); self.last=None
+        # Menu bar
+        mb=tk.Menu(r); r.config(menu=mb)
+        m=tk.Menu(mb,tearoff=0); mb.add_cascade(label='File',menu=m,underline=0)
+        m.add_command(label='Choose Files to Check...',command=lambda:self.pick(self.src),accelerator='Ctrl+O',underline=0)
+        m.add_command(label='Choose Output Folder...',command=lambda:self.pick(self.dst),underline=7)
+        m.add_separator(); m.add_command(label='Open Last Results Folder',command=self.open_last,underline=5)
+        m.add_separator(); m.add_command(label='Quit',command=r.destroy,accelerator='Ctrl+Q',underline=0)
+        m=tk.Menu(mb,tearoff=0); mb.add_cascade(label='Scan',menu=m,underline=0)
+        m.add_command(label='Start Scan and Recover',command=self.start,accelerator='F5',underline=0)
+        m.add_command(label='Stop After Current File',command=self.stop.set,accelerator='Esc',underline=0)
+        m=tk.Menu(mb,tearoff=0); mb.add_cascade(label='Help',menu=m,underline=0)
+        m.add_command(label='How It Works',command=self.howto,underline=0)
+        m.add_command(label='About Tux File Recovery',command=lambda:messagebox.showinfo('About','Tux File Recovery 2.2\n\nNon-destructive inspection and salvage of damaged or recovered files.'),underline=0)
+        r.bind('<Control-o>',lambda e:self.pick(self.src)); r.bind('<Control-q>',lambda e:r.destroy()); r.bind('<F5>',lambda e:self.start()); r.bind('<Escape>',lambda e:self.stop.set())
+        # Step 1: folders
+        box=ttk.LabelFrame(r,text=' Step 1 - Choose folders ',padding=8); box.pack(fill='x',padx=8,pady=(8,4))
+        for label,var in [('Files to check',self.src),('Save results to',self.dst)]:
+            f=ttk.Frame(box); f.pack(fill='x',pady=2); ttk.Label(f,text=label,width=16).pack(side='left'); ttk.Entry(f,textvariable=var).pack(side='left',fill='x',expand=True,padx=4); ttk.Button(f,text='Browse...',command=lambda v=var:self.pick(v)).pack(side='left')
+        # Step 2: scan
+        box=ttk.LabelFrame(r,text=' Step 2 - Scan ',padding=8); box.pack(fill='x',padx=8,pady=4)
+        self.go=ttk.Button(box,text='Scan and Recover',command=self.start); self.go.pack(side='left'); ttk.Button(box,text='Stop',command=self.stop.set).pack(side='left',padx=4); ttk.Label(box,textvariable=self.msg).pack(side='left',padx=8)
+        # Results
+        box=ttk.LabelFrame(r,text=' Results ',padding=8); box.pack(fill='both',expand=True,padx=8,pady=(4,8))
+        self.tree=ttk.Treeview(box,columns=('file','status','type'),show='headings'); sb=ttk.Scrollbar(box,orient='vertical',command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
+        for c,w in [('file',380),('status',220),('type',320)]: self.tree.heading(c,text=c.title()); self.tree.column(c,width=w)
+        sb.pack(side='right',fill='y'); self.tree.pack(side='left',fill='both',expand=True); r.after(100,self.poll)
+    def pick(self,var):
+        d=filedialog.askdirectory()
+        if d: var.set(d)
+    def open_last(self):
+        if not self.last: return messagebox.showinfo('Results','No scan has finished yet in this session.')
+        subprocess.Popen(['xdg-open',str(self.last)])
+    def howto(self):
+        messagebox.showinfo('How It Works','1. Files to check: the folder holding recovered or damaged files.\n2. Save results to: a different folder (it must not be inside the first one).\n3. Click Scan and Recover (F5).\n\nYour original files are never changed. Each scan creates a TuxFileRecovery-... folder with report.csv and anything salvaged.')
+    def start(self):
+        if str(self.go['state'])=='disabled': return
+        if not self.src.get() or not self.dst.get(): return messagebox.showerror('Folders','Choose both folders.')
+        s=P(self.src.get()).resolve(); d=P(self.dst.get()).resolve()
+        if not s.is_dir() or s==d or s in d.parents or d in s.parents: return messagebox.showerror('Folders','Choose separate, non-overlapping folders.')
+        self.stop.clear(); self.go.config(state='disabled'); self.tree.delete(*self.tree.get_children()); threading.Thread(target=self.run,args=(s,d),daemon=True).start()
+    def run(self,s,d):
+        import tempfile
+        try:
+            d.mkdir(parents=True,exist_ok=True); run=P(tempfile.mkdtemp(prefix='TuxFileRecovery-',dir=d)); self.last=run; seen={}; n=0
+            with (run/'report.csv').open('w',newline='',encoding='utf-8') as f:
+                w=csv.writer(f); w.writerow(['Source','Bytes','Detected type','Status','Entropy','SHA256','Duplicate of','Recovered output','Notes'])
+                for root,dirs,files in os.walk(s,followlinks=False):
+                    for name in files:
+                        if self.stop.is_set(): break
+                        p=P(root)/name
+                        if p.is_symlink() or not p.is_file(): continue
+                        n+=1
+                        try: row=deep(p,run/'recovered'/str(n),seen)
+                        except Exception as e: row=[str(p),'','','Error','','','','',str(e)]
+                        w.writerow(row); f.flush(); self.q.put(('row',row,n))
+                    if self.stop.is_set(): break
+            self.q.put(('done',f'{"Stopped" if self.stop.is_set() else "Finished"}: {n} files. Report: {run}/report.csv'))
+        except Exception as e: self.q.put(('done',str(e)))
+    def poll(self):
+        for _ in range(200):
+            try: x=self.q.get_nowait()
+            except queue.Empty: break
+            if x[0]=='row': self.tree.insert('', 'end',values=(x[1][0],x[1][3],x[1][2])); self.msg.set(f'Processed {x[2]} files')
+            else: self.msg.set(x[1]); self.go.config(state='normal')
+        self.r.after(100,self.poll)
+if __name__=='__main__':
+    r=tk.Tk(className='tux-file-recovery'); App(r)
+    try: r.iconphoto(True, tk.PhotoImage(file='/usr/share/icons/hicolor/256x256/apps/tux-file-recovery.png'))
+    except Exception: pass
+    r.mainloop()
